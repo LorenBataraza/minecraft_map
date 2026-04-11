@@ -28,7 +28,9 @@ static esp_lcd_panel_handle_t panel_handle = NULL;
 static uint16_t *lcd_framebuffer = NULL;
 
 // TCA9554 current output state
-static uint8_t tca9554_output_state = 0xFF;
+// Bit 6 (EXIO6) = BEE_EN - debe estar en LOW para apagar buzzer
+static uint8_t tca9554_output_state = 0x00;  // Todo en LOW inicialmente
+
 
 // Simple 8x8 font for text display
 static const uint8_t font8x8_basic[96][8] __attribute__((unused)) = {
@@ -131,6 +133,10 @@ static void st7701_write_data(uint8_t data)
 
 static void st7701_init_sequence(void)
 {
+    // Estado inicial: TP_RST=1, BL_EN=1, LCD_RST=1, BUZZER=0 (apagado)
+    uint8_t initial_state = EXIO_TP_RST | EXIO_BL_EN | EXIO_LCD_RST;
+    tca9554_write(initial_state);
+    
     // Reset LCD
     tca9554_set_pin(EXIO_LCD_RST, false);
     vTaskDelay(pdMS_TO_TICKS(20));

@@ -17,6 +17,7 @@
 #include "board_config.h"
 #include "lodepng.h"
 
+#define TILE_SERVER_IP "151.101.1.67"
 static const char *TAG = "TILE_FETCH";
 
 // HTTP receive buffer
@@ -74,7 +75,7 @@ static esp_err_t download_tile(int zoom, int tile_x, int tile_y, uint8_t **png_d
 {
     char url[128];
     snprintf(url, sizeof(url), "http://%s/%d/%d/%d.png", 
-             TILE_SERVER_HOST, zoom, tile_x, tile_y);
+             TILE_SERVER_IP, zoom, tile_x, tile_y);
     
     ESP_LOGI(TAG, "Downloading: %s", url);
     

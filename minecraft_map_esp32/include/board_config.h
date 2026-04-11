@@ -73,26 +73,34 @@
 #define GT911_ADDR              0x5D    // Can also be 0x14
 
 // =============================================================================
-// TCA9554 IO Expander Pin Mapping
+// TCA9554 IO Expander Pin Mapping (según tabla oficial Waveshare V2)
 // =============================================================================
-// These pins are controlled via I2C through the TCA9554 chip
+// Todas las definiciones son MÁSCARAS DE BITS
 
-#define EXIO_LCD_RST            (1 << 1)    // EXIO1 - LCD Reset
-#define EXIO_LCD_CS             (1 << 3)    // EXIO3 - LCD Chip Select (for SPI init)
-#define EXIO_LCD_BL             (1 << 4)    // EXIO4 - Backlight
-#define EXIO_TOUCH_RST          (1 << 0)    // EXIO0 - Touch Reset
-#define EXIO_BUZZER             (1 << 7)    // EXIO7 - Buzzer (active low)
+#define EXIO_TP_RST     (1 << 0)   // EXIO0 - Touch reset
+#define EXIO_BL_EN      (1 << 1)   // EXIO1 - Backlight enable
+#define EXIO_LCD_RST    (1 << 2)   // EXIO2 - LCD reset
+#define EXIO_SD_CS      (1 << 3)   // EXIO3 - SD card CS
+#define EXIO_BLC        (1 << 4)   // EXIO4 - Backlight control (extra?)
+#define EXIO_BUZZER     (1 << 5)   // EXIO5 - Buzzer enable
+#define EXIO_RTC_INT    (1 << 6)   // EXIO6 - RTC interrupt (input)
+#define EXIO_DO1        (1 << 7)   // EXIO7 - Digital output 1
+
+// Alias para compatibilidad con código existente
+#define EXIO_LCD_BL     EXIO_BL_EN
+#define EXIO_LCD_CS     EXIO_SD_CS
+#define EXIO_TOUCH_RST  EXIO_TP_RST
 
 // =============================================================================
 // WiFi Configuration
 // =============================================================================
 
 #ifndef WIFI_SSID
-#define WIFI_SSID               "Alumnos"
+#define WIFI_SSID               "Lacabraera"
 #endif
 
 #ifndef WIFI_PASSWORD
-#define WIFI_PASSWORD           "IBalseiro25"
+#define WIFI_PASSWORD           "qwertyui"
 #endif
 
 #define WIFI_MAXIMUM_RETRY      5
