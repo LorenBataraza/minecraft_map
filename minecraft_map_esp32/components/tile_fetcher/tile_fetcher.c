@@ -1,8 +1,8 @@
 /**
  * @file tile_fetcher.c
- * @brief HTTP tile fetcher and PNG decoder for OpenStreetMap tiles
+ * @brief Tile downloader from OpenStreetMap
  * 
- * Downloads tiles from OpenTopoMap (HTTP) and decodes PNG using lodepng.
+ * Corregido para usar hostname correcto (no IP directa)
  */
 
 #include <string.h>
@@ -17,27 +17,29 @@
 #include "board_config.h"
 #include "lodepng.h"
 
-#define TILE_SERVER_IP "151.101.1.67"
 static const char *TAG = "TILE_FETCH";
 
-// HTTP receive buffer
-static uint8_t *http_buffer = NULL;
-static int http_buffer_len = 0;
+// Tile server configuration
+#define TILE_URL_FORMAT     "http://%s/%d/%d/%d.png"
+#define USER_AGENT          "ESP32-MinecraftMap/1.0 (contact@example.com)"
+#define HTTP_TIMEOUT_MS     15000
+#define TILE_SIZE           256
 
-/**
- * @brief Convert latitude/longitude to tile coordinates
- * 
- * Uses Web Mercator projection (EPSG:3857)
- * Formula from: https://wiki.openstreetmap.org/wiki/Slippy_map_tilenames
- */
+// Buffer para HTTP response
+#define HTTP_BUFFER_SIZE    (64 * 1024)  // 64KB para tile PNG
+
+// =============================================================================
+// Tile coordinate calculation (Web Mercator)
+// =============================================================================
+
 void lat_lon_to_tile(float lat, float lon, int zoom, int *tile_x, int *tile_y)
 {
     int n = 1 << zoom;  // 2^zoom
     
-    // X is simple linear mapping
+    // X coordinate
     *tile_x = (int)((lon + 180.0f) / 360.0f * n);
     
-    // Y uses Mercator projection (that's why it has asinh/tan)
+    // Y coordinate (Mercator projection)
     float lat_rad = lat * M_PI / 180.0f;
     *tile_y = (int)((1.0f - asinhf(tanf(lat_rad)) / M_PI) / 2.0f * n);
     
@@ -48,17 +50,28 @@ void lat_lon_to_tile(float lat, float lon, int zoom, int *tile_x, int *tile_y)
     if (*tile_y >= n) *tile_y = n - 1;
 }
 
-/**
- * @brief HTTP event handler
- */
+// =============================================================================
+// HTTP Response Handler
+// =============================================================================
+
+typedef struct {
+    uint8_t *buffer;
+    int buffer_size;
+    int data_len;
+} http_response_t;
+
 static esp_err_t http_event_handler(esp_http_client_event_t *evt)
 {
+    http_response_t *resp = (http_response_t *)evt->user_data;
+    
     switch (evt->event_id) {
         case HTTP_EVENT_ON_DATA:
-            if (!esp_http_client_is_chunked_response(evt->client)) {
-                if (http_buffer && (http_buffer_len + evt->data_len < HTTP_RECV_BUFFER_SIZE)) {
-                    memcpy(http_buffer + http_buffer_len, evt->data, evt->data_len);
-                    http_buffer_len += evt->data_len;
+            if (resp && resp->buffer && evt->data_len > 0) {
+                if (resp->data_len + evt->data_len <= resp->buffer_size) {
+                    memcpy(resp->buffer + resp->data_len, evt->data, evt->data_len);
+                    resp->data_len += evt->data_len;
+                } else {
+                    ESP_LOGW(TAG, "Buffer overflow, truncating data");
                 }
             }
             break;
@@ -68,127 +81,153 @@ static esp_err_t http_event_handler(esp_http_client_event_t *evt)
     return ESP_OK;
 }
 
-/**
- * @brief Download a single tile from the server
- */
-static esp_err_t download_tile(int zoom, int tile_x, int tile_y, uint8_t **png_data, size_t *png_size)
+// =============================================================================
+// Tile Fetching
+// =============================================================================
+
+esp_err_t fetch_and_decode_tile(int tile_x, int tile_y, int zoom,
+                                 uint8_t *output_buffer, int buf_width,
+                                 int offset_x, int offset_y)
 {
-    char url[128];
-    snprintf(url, sizeof(url), "http://%s/%d/%d/%d.png", 
-             TILE_SERVER_IP, zoom, tile_x, tile_y);
+    esp_err_t ret = ESP_FAIL;
+    
+    // Allocate HTTP buffer in PSRAM
+    uint8_t *http_buffer = heap_caps_malloc(HTTP_BUFFER_SIZE, MALLOC_CAP_SPIRAM);
+    if (!http_buffer) {
+        ESP_LOGE(TAG, "Failed to allocate HTTP buffer");
+        return ESP_ERR_NO_MEM;
+    }
+    
+    http_response_t response = {
+        .buffer = http_buffer,
+        .buffer_size = HTTP_BUFFER_SIZE,
+        .data_len = 0,
+    };
+    
+    // Build URL with hostname (NOT IP)
+    char url[256];
+    snprintf(url, sizeof(url), TILE_URL_FORMAT,
+             TILE_SERVER_HOST, zoom, tile_x, tile_y);
     
     ESP_LOGI(TAG, "Downloading: %s", url);
     
-    // Allocate HTTP buffer in PSRAM
-    if (http_buffer == NULL) {
-        http_buffer = heap_caps_malloc(HTTP_RECV_BUFFER_SIZE, MALLOC_CAP_SPIRAM);
-        if (http_buffer == NULL) {
-            ESP_LOGE(TAG, "Failed to allocate HTTP buffer");
-            return ESP_ERR_NO_MEM;
-        }
-    }
-    http_buffer_len = 0;
-    
+    // Configure HTTP client
     esp_http_client_config_t config = {
         .url = url,
         .event_handler = http_event_handler,
-        .timeout_ms = 10000,
-        .user_agent = "MinecraftMapESP32/1.0",
+        .user_data = &response,
+        .timeout_ms = HTTP_TIMEOUT_MS,
+        .user_agent = USER_AGENT,
+        .buffer_size = 4096,
+        .buffer_size_tx = 1024,
     };
     
     esp_http_client_handle_t client = esp_http_client_init(&config);
-    if (client == NULL) {
-        ESP_LOGE(TAG, "Failed to init HTTP client");
+    if (!client) {
+        ESP_LOGE(TAG, "Failed to create HTTP client");
+        free(http_buffer);
         return ESP_FAIL;
     }
     
-    esp_err_t err = esp_http_client_perform(client);
+    // Perform HTTP request
+    ret = esp_http_client_perform(client);
     
-    if (err == ESP_OK) {
-        int status = esp_http_client_get_status_code(client);
-        if (status == 200) {
-            *png_data = http_buffer;
-            *png_size = http_buffer_len;
-            ESP_LOGI(TAG, "Downloaded %d bytes", http_buffer_len);
-        } else {
-            ESP_LOGE(TAG, "HTTP error: %d", status);
-            err = ESP_FAIL;
-        }
-    } else {
-        ESP_LOGE(TAG, "HTTP request failed: %s", esp_err_to_name(err));
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "HTTP request failed: %s", esp_err_to_name(ret));
+        goto cleanup;
     }
     
-    esp_http_client_cleanup(client);
-    return err;
-}
-
-/**
- * @brief Decode PNG and copy to destination buffer
- */
-static esp_err_t decode_png_to_buffer(
-    const uint8_t *png_data, size_t png_size,
-    uint8_t *dest_buffer, int dest_stride,
-    int dest_x, int dest_y)
-{
-    unsigned char *image = NULL;
+    int status_code = esp_http_client_get_status_code(client);
+    
+    if (status_code != 200) {
+        ESP_LOGE(TAG, "HTTP error: %d", status_code);
+        ret = ESP_FAIL;
+        goto cleanup;
+    }
+    
+    ESP_LOGI(TAG, "Downloaded %d bytes", response.data_len);
+    
+    // Decode PNG
+    unsigned char *decoded_image = NULL;
     unsigned width, height;
     
-    // Decode PNG (lodepng outputs RGBA)
-    unsigned error = lodepng_decode32(&image, &width, &height, png_data, png_size);
+    unsigned error = lodepng_decode32(&decoded_image, &width, &height,
+                                       http_buffer, response.data_len);
     
     if (error) {
         ESP_LOGE(TAG, "PNG decode error %u: %s", error, lodepng_error_text(error));
-        return ESP_FAIL;
+        ret = ESP_FAIL;
+        goto cleanup;
     }
     
     if (width != TILE_SIZE || height != TILE_SIZE) {
-        ESP_LOGW(TAG, "Unexpected tile size: %ux%u (expected %dx%d)", 
-                 width, height, TILE_SIZE, TILE_SIZE);
+        ESP_LOGW(TAG, "Unexpected tile size: %ux%u", width, height);
     }
     
-    // Copy RGBA to RGB in destination buffer
-    for (unsigned y = 0; y < height && y < TILE_SIZE; y++) {
-        for (unsigned x = 0; x < width && x < TILE_SIZE; x++) {
-            int src_idx = (y * width + x) * 4;  // RGBA
-            int dst_x = dest_x + x;
-            int dst_y = dest_y + y;
-            int dst_idx = (dst_y * dest_stride + dst_x) * 3;  // RGB
+    // Copy decoded RGBA to output buffer as RGB888
+    // decoded_image is RGBA (4 bytes per pixel)
+    // output_buffer is RGB888 (3 bytes per pixel)
+    for (int y = 0; y < TILE_SIZE && (offset_y + y) < buf_width; y++) {
+        for (int x = 0; x < TILE_SIZE && (offset_x + x) < buf_width; x++) {
+            int src_idx = (y * TILE_SIZE + x) * 4;  // RGBA
+            int dst_idx = ((offset_y + y) * buf_width + (offset_x + x)) * 3;  // RGB888
             
-            dest_buffer[dst_idx + 0] = image[src_idx + 0];  // R
-            dest_buffer[dst_idx + 1] = image[src_idx + 1];  // G
-            dest_buffer[dst_idx + 2] = image[src_idx + 2];  // B
+            output_buffer[dst_idx + 0] = decoded_image[src_idx + 0];  // R
+            output_buffer[dst_idx + 1] = decoded_image[src_idx + 1];  // G
+            output_buffer[dst_idx + 2] = decoded_image[src_idx + 2];  // B
         }
     }
     
-    free(image);  // lodepng uses malloc
+    free(decoded_image);
+    ret = ESP_OK;
+    ESP_LOGI(TAG, "Tile decoded successfully");
     
-    ESP_LOGI(TAG, "Decoded tile %ux%u to position (%d, %d)", width, height, dest_x, dest_y);
-    return ESP_OK;
-}
-
-/**
- * @brief Fetch a tile and decode it directly to the work buffer
- */
-esp_err_t fetch_and_decode_tile(
-    int zoom, int tile_x, int tile_y,
-    uint8_t *dest_buffer,
-    int dest_stride,
-    int dest_x, int dest_y)
-{
-    uint8_t *png_data = NULL;
-    size_t png_size = 0;
+cleanup:
+    esp_http_client_cleanup(client);
+    free(http_buffer);
     
-    // Download tile
-    esp_err_t ret = download_tile(zoom, tile_x, tile_y, &png_data, &png_size);
-    if (ret != ESP_OK) {
-        return ret;
-    }
-    
-    // Decode and copy to buffer
-    ret = decode_png_to_buffer(png_data, png_size, dest_buffer, dest_stride, dest_x, dest_y);
-    
-    // Rate limiting - be nice to the tile server
+    // Rate limiting - esperar 100ms entre requests
     vTaskDelay(pdMS_TO_TICKS(100));
     
     return ret;
+}
+
+// =============================================================================
+// Fetch multiple tiles (2x2 grid)
+// =============================================================================
+
+esp_err_t fetch_tiles_grid(float lat, float lon, int zoom, uint8_t *output_buffer, int buf_size)
+{
+    int center_x, center_y;
+    lat_lon_to_tile(lat, lon, zoom, &center_x, &center_y);
+    
+    ESP_LOGI(TAG, "Center tile: (%d, %d) at zoom %d", center_x, center_y, zoom);
+    
+    // Clear buffer
+    memset(output_buffer, 128, buf_size);  // Gray background
+    
+    // Fetch 2x2 grid of tiles
+    int tiles_fetched = 0;
+    
+    for (int ty = 0; ty < 2; ty++) {
+        for (int tx = 0; tx < 2; tx++) {
+            int tile_x = center_x + tx;
+            int tile_y = center_y + ty;
+            int offset_x = tx * TILE_SIZE;
+            int offset_y = ty * TILE_SIZE;
+            
+            esp_err_t ret = fetch_and_decode_tile(tile_x, tile_y, zoom,
+                                                   output_buffer, 512,
+                                                   offset_x, offset_y);
+            if (ret == ESP_OK) {
+                tiles_fetched++;
+            } else {
+                ESP_LOGW(TAG, "Failed to fetch tile (%d, %d)", tile_x, tile_y);
+            }
+        }
+    }
+    
+    ESP_LOGI(TAG, "Fetched %d/4 tiles", tiles_fetched);
+    
+    return (tiles_fetched > 0) ? ESP_OK : ESP_FAIL;
 }

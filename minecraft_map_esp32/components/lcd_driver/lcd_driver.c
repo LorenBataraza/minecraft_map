@@ -2,10 +2,10 @@
  * @file lcd_driver.c
  * @brief LCD driver for ST7701 via RGB interface
  * 
- * This driver handles:
- * - TCA9554 I/O expander for LCD control signals (reset, backlight, CS)
- * - ST7701 initialization via 3-wire SPI
- * - RGB interface configuration with ESP32-S3 LCD peripheral
+ * Corregido para ESP32-S3-Touch-LCD-4 V2:
+ * - I2C en GPIO15/GPIO7
+ * - Buzzer en EXIO5 (ACTIVE HIGH) - mantener en LOW
+ * - Backlight en EXIO1
  */
 
 #include <string.h>
@@ -28,18 +28,7 @@ static esp_lcd_panel_handle_t panel_handle = NULL;
 static uint16_t *lcd_framebuffer = NULL;
 
 // TCA9554 current output state
-// Bit 6 (EXIO6) = BEE_EN - debe estar en LOW para apagar buzzer
-static uint8_t tca9554_output_state = 0x00;  // Todo en LOW inicialmente
-
-
-// Simple 8x8 font for text display
-static const uint8_t font8x8_basic[96][8] __attribute__((unused)) = {
-    { 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 },  // space
-    { 0x18, 0x3C, 0x3C, 0x18, 0x18, 0x00, 0x18, 0x00 },  // !
-    { 0x36, 0x36, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 },  // "
-    // ... (abbreviated - in real implementation include full font)
-    { 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 },  // placeholder
-};
+static uint8_t tca9554_output_state = 0x00;
 
 // =============================================================================
 // TCA9554 I/O Expander Functions
@@ -49,11 +38,11 @@ static esp_err_t tca9554_init(void)
 {
     i2c_config_t conf = {
         .mode = I2C_MODE_MASTER,
-        .sda_io_num = I2C0_SDA_PIN,
-        .scl_io_num = I2C0_SCL_PIN,
+        .sda_io_num = I2C_SDA_PIN,
+        .scl_io_num = I2C_SCL_PIN,
         .sda_pullup_en = GPIO_PULLUP_ENABLE,
         .scl_pullup_en = GPIO_PULLUP_ENABLE,
-        .master.clk_speed = I2C0_FREQ_HZ,
+        .master.clk_speed = I2C_FREQ_HZ,
     };
     
     esp_err_t ret = i2c_param_config(I2C_NUM_0, &conf);
@@ -90,35 +79,48 @@ static esp_err_t tca9554_set_pin(uint8_t pin_mask, bool high)
 // ST7701 Initialization via 3-wire SPI (bit-banged through TCA9554)
 // =============================================================================
 
-// Note: ST7701 uses a special 9-bit SPI protocol
-// We bit-bang it through the IO expander since it's only needed for init
+// Pines para SPI bit-bang (según esquemático V2)
+// NOTA: El ST7701 usa SPI de 9 bits para inicialización
+// SDA y SCK van por GPIO directamente, no por TCA9554
+#define ST7701_SDA_PIN  GPIO_NUM_1   // LCD_SDA según tabla
+#define ST7701_SCK_PIN  GPIO_NUM_2   // LCD_SCL según tabla
 
-#define ST7701_SDA_PIN  (1 << 2)  // EXIO2
-#define ST7701_SCK_PIN  (1 << 5)  // EXIO5
+static void spi_gpio_init(void)
+{
+    gpio_config_t io_conf = {
+        .pin_bit_mask = (1ULL << ST7701_SDA_PIN) | (1ULL << ST7701_SCK_PIN),
+        .mode = GPIO_MODE_OUTPUT,
+        .pull_up_en = GPIO_PULLUP_DISABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type = GPIO_INTR_DISABLE,
+    };
+    gpio_config(&io_conf);
+}
 
 static void st7701_write_byte(uint8_t data, bool is_command)
 {
-    // First bit: 0 = command, 1 = data
-    tca9554_set_pin(EXIO_LCD_CS, false);  // CS low
-    vTaskDelay(1);
+    // CS LOW (a través de TCA9554)
+    tca9554_set_pin(EXIO_LCD_CS, false);
+    esp_rom_delay_us(10);
     
-    // Send DC bit
-    tca9554_set_pin(ST7701_SDA_PIN, !is_command);
-    tca9554_set_pin(ST7701_SCK_PIN, false);
-    vTaskDelay(1);
-    tca9554_set_pin(ST7701_SCK_PIN, true);
-    vTaskDelay(1);
+    // Send DC bit (0 = command, 1 = data)
+    gpio_set_level(ST7701_SDA_PIN, !is_command);
+    gpio_set_level(ST7701_SCK_PIN, 0);
+    esp_rom_delay_us(10);
+    gpio_set_level(ST7701_SCK_PIN, 1);
+    esp_rom_delay_us(10);
     
-    // Send 8 data bits
+    // Send 8 data bits, MSB first
     for (int i = 7; i >= 0; i--) {
-        tca9554_set_pin(ST7701_SDA_PIN, (data >> i) & 0x01);
-        tca9554_set_pin(ST7701_SCK_PIN, false);
-        vTaskDelay(1);
-        tca9554_set_pin(ST7701_SCK_PIN, true);
-        vTaskDelay(1);
+        gpio_set_level(ST7701_SDA_PIN, (data >> i) & 0x01);
+        gpio_set_level(ST7701_SCK_PIN, 0);
+        esp_rom_delay_us(10);
+        gpio_set_level(ST7701_SCK_PIN, 1);
+        esp_rom_delay_us(10);
     }
     
-    tca9554_set_pin(EXIO_LCD_CS, true);  // CS high
+    // CS HIGH
+    tca9554_set_pin(EXIO_LCD_CS, true);
 }
 
 static void st7701_write_cmd(uint8_t cmd)
@@ -133,18 +135,29 @@ static void st7701_write_data(uint8_t data)
 
 static void st7701_init_sequence(void)
 {
-    // Estado inicial: TP_RST=1, BL_EN=1, LCD_RST=1, BUZZER=0 (apagado)
-    uint8_t initial_state = EXIO_TP_RST | EXIO_BL_EN | EXIO_LCD_RST;
-    tca9554_write(initial_state);
-    
+    // =========================================
+    // ESTADO INICIAL SEGURO - BUZZER OFF
+    // =========================================
+    // EXIO0=1 (TP_RST), EXIO1=1 (BL_EN), EXIO2=1 (LCD_RST)
+    // EXIO5=0 (BUZZER OFF)
+    // Valor: 0x07 = 0b00000111
+    ESP_LOGI(TAG, "Setting TCA9554 initial state (buzzer OFF)...");
+    tca9554_write(TCA9554_INIT_STATE);  // 0x07
+    vTaskDelay(pdMS_TO_TICKS(50));
+
     // Reset LCD
+    ESP_LOGI(TAG, "Resetting LCD...");
     tca9554_set_pin(EXIO_LCD_RST, false);
     vTaskDelay(pdMS_TO_TICKS(20));
     tca9554_set_pin(EXIO_LCD_RST, true);
     vTaskDelay(pdMS_TO_TICKS(120));
     
-    // ST7701S initialization sequence for 480x480 RGB
-    // This sequence is vendor-specific and may need adjustment
+    // Inicializar GPIO para SPI
+    spi_gpio_init();
+    
+    // =========================================
+    // ST7701S initialization sequence
+    // =========================================
     
     // Command 2 BK0
     st7701_write_cmd(0xFF);
@@ -290,7 +303,7 @@ static esp_err_t rgb_panel_init(uint16_t *framebuffer)
             .vsync_front_porch = LCD_VSYNC_FRONT_PORCH,
             .vsync_pulse_width = LCD_VSYNC_PULSE_WIDTH,
             .flags = {
-                .pclk_active_neg = true,
+                .pclk_active_neg = false,
             },
         },
         .data_width = 16,
@@ -341,11 +354,7 @@ esp_err_t lcd_init(uint16_t *framebuffer)
         return ret;
     }
     
-    // Set initial pin states
-    tca9554_write(0xFF);  // All high
-    tca9554_set_pin(EXIO_BUZZER, false);  // Buzzer off
-    
-    // Initialize ST7701 via SPI
+    // Initialize ST7701 via SPI (esto también configura el estado inicial del TCA9554)
     ESP_LOGI(TAG, "Initializing ST7701...");
     st7701_init_sequence();
     
@@ -379,45 +388,9 @@ void lcd_fill_color(uint16_t color)
     lcd_draw_bitmap(0, 0, LCD_H_RES, LCD_V_RES, lcd_framebuffer);
 }
 
-void lcd_draw_text(int x, int y, const char *text, uint16_t color)
-{
-    if (lcd_framebuffer == NULL) return;
-    
-    int cursor_x = x;
-    int cursor_y = y;
-    
-    while (*text) {
-        char c = *text++;
-        if (c < 32 || c > 127) c = ' ';
-        int idx = c - 32;
-        
-        // Draw character (simplified - just draws a block for now)
-        for (int py = 0; py < 8; py++) {
-            for (int px = 0; px < 8; px++) {
-                int fx = cursor_x + px;
-                int fy = cursor_y + py;
-                if (fx >= 0 && fx < LCD_H_RES && fy >= 0 && fy < LCD_V_RES) {
-                    // Simple block character for now
-                    if (c != ' ') {
-                        lcd_framebuffer[fy * LCD_H_RES + fx] = color;
-                    }
-                }
-            }
-        }
-        
-        cursor_x += 8;
-        if (cursor_x >= LCD_H_RES - 8) {
-            cursor_x = x;
-            cursor_y += 10;
-        }
-    }
-    
-    lcd_draw_bitmap(0, 0, LCD_H_RES, LCD_V_RES, lcd_framebuffer);
-}
-
 void lcd_backlight(bool on)
 {
-    tca9554_set_pin(EXIO_LCD_BL, on);
+    tca9554_set_pin(EXIO_BL_EN, on);
     ESP_LOGI(TAG, "Backlight %s", on ? "ON" : "OFF");
 }
 
